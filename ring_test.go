@@ -172,6 +172,160 @@ func TestRingInflightAccounting(t *testing.T) {
 	}
 }
 
+func fillRing(t *testing.T, ring *ring) {
+	t.Helper()
+	for i := range int(ring.size) {
+		if _, err := ring.PutOne(context.Background(), cmds.NewCompleted([]string{"fill", strconv.Itoa(i)})); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// recycleOne simulates the pipe consuming one slot: write it, then take its result channel.
+// It returns the first command word of what was written.
+func recycleOne(t *testing.T, ring *ring) string {
+	t.Helper()
+	one, multi, _ := ring.NextWriteCmd()
+	var name string
+	switch {
+	case !one.IsEmpty():
+		name = one.Commands()[0]
+	case len(multi) != 0:
+		name = multi[0].Commands()[0]
+	default:
+		t.Fatal("expected a command to write")
+	}
+	if _, _, ch, _ := ring.NextResultCh(); ch == nil {
+		t.Fatal("expected a result channel")
+	}
+	ring.FinishResult()
+	return name
+}
+
+func waitPut(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(3 * time.Second):
+		t.Fatal("Put did not return in time")
+		return nil
+	}
+}
+
+func TestRingContextWhenFull(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	puts := map[string]func(ctx context.Context, ring *ring, name string) error{
+		"PutOne": func(ctx context.Context, ring *ring, name string) error {
+			_, err := ring.PutOne(ctx, cmds.NewCompleted([]string{name}))
+			return err
+		},
+		"PutMulti": func(ctx context.Context, ring *ring, name string) error {
+			_, err := ring.PutMulti(ctx, cmds.NewMultiCompleted([][]string{{name}, {"b"}}), nil)
+			return err
+		},
+	}
+
+	for name, put := range puts {
+		t.Run(name+" returns when the context is done", func(t *testing.T) {
+			ring := newRing(1)
+			fillRing(t, ring)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- put(ctx, ring, "late") }()
+
+			if err := waitPut(t, done); err != context.DeadlineExceeded {
+				t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+			}
+			if got := ring.waiters.Load(); got != 0 {
+				t.Fatalf("waiters should be 0, got %d", got)
+			}
+			// drain so the leak detector sees a clean state
+			for range int(ring.size) {
+				recycleOne(t, ring)
+			}
+		})
+
+		t.Run(name+" returns when the context is canceled", func(t *testing.T) {
+			ring := newRing(1)
+			fillRing(t, ring)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- put(ctx, ring, "late") }()
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+
+			if err := waitPut(t, done); err != context.Canceled {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			for range int(ring.size) {
+				recycleOne(t, ring)
+			}
+		})
+
+		t.Run(name+" abandoned by its context leaves no hole in the ring", func(t *testing.T) {
+			ring := newRing(1)
+			fillRing(t, ring)
+
+			for range 10 { // several abandoned admissions while full
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				done := make(chan error, 1)
+				go func() { done <- put(ctx, ring, "abandoned") }()
+				if err := waitPut(t, done); err == nil {
+					t.Fatal("expected an error from a full ring")
+				}
+				cancel()
+			}
+
+			for range int(ring.size) { // consume the filled slots
+				if got := recycleOne(t, ring); got != "fill" {
+					t.Fatalf("unexpected command %v, abandoned puts must never be enqueued", got)
+				}
+			}
+
+			// the ring must still deliver, in order, what is put after the abandoned attempts
+			for i := range 3 * int(ring.size) {
+				done := make(chan error, 1)
+				go func() { done <- put(context.Background(), ring, "after"+strconv.Itoa(i)) }()
+				if err := waitPut(t, done); err != nil {
+					t.Fatal(err)
+				}
+				if got := recycleOne(t, ring); got != "after"+strconv.Itoa(i) {
+					t.Fatalf("expected after%d, got %v", i, got)
+				}
+			}
+			if got := ring.inflight(); got != 0 {
+				t.Fatalf("inflight should be 0, got %d", got)
+			}
+		})
+
+		t.Run(name+" blocked with a live context is admitted once a slot is recycled", func(t *testing.T) {
+			ring := newRing(1)
+			fillRing(t, ring)
+
+			done := make(chan error, 1)
+			go func() { done <- put(context.Background(), ring, "waiting") }()
+			select {
+			case err := <-done:
+				t.Fatalf("Put should block while the ring is full, got %v", err)
+			case <-time.After(30 * time.Millisecond):
+			}
+
+			recycleOne(t, ring)
+			if err := waitPut(t, done); err != nil {
+				t.Fatal(err)
+			}
+			for range int(ring.size) { // the remaining fill, then "waiting"
+				recycleOne(t, ring)
+			}
+		})
+	}
+}
+
 // inflight returns the number of positions claimed but not yet recycled.
 func (r *ring) inflight() int32 {
 	return int32(atomic.LoadUint32(&r.write) - atomic.LoadUint32(&r.released))

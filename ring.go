@@ -114,8 +114,13 @@ func (r *ring) release() {
 	}
 }
 
-func (r *ring) PutOne(_ context.Context, m Completed) (chan RedisResult, error) {
-	n, _ := r.claim(context.Background())
+// PutOne blocks while the ring is full, and gives up with ctx.Err() if ctx is done before a slot is available.
+// Once PutOne returns a channel, the command is enqueued and it is no longer affected by ctx.
+func (r *ring) PutOne(ctx context.Context, m Completed) (chan RedisResult, error) {
+	n, err := r.claim(ctx)
+	if err != nil {
+		return nil, err
+	}
 	n.c1.L.Lock()
 	for n.mark != 0 {
 		n.c1.Wait()
@@ -130,8 +135,12 @@ func (r *ring) PutOne(_ context.Context, m Completed) (chan RedisResult, error) 
 	return n.ch, nil
 }
 
-func (r *ring) PutMulti(_ context.Context, m []Completed, resps []RedisResult) (chan RedisResult, error) {
-	n, _ := r.claim(context.Background())
+// PutMulti behaves like PutOne.
+func (r *ring) PutMulti(ctx context.Context, m []Completed, resps []RedisResult) (chan RedisResult, error) {
+	n, err := r.claim(ctx)
+	if err != nil {
+		return nil, err
+	}
 	n.c1.L.Lock()
 	for n.mark != 0 {
 		n.c1.Wait()
