@@ -2,8 +2,11 @@ package rueidis
 
 import (
 	"context"
+	"errors"
+	"math/rand"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -323,6 +326,152 @@ func TestRingContextWhenFull(t *testing.T) {
 				recycleOne(t, ring)
 			}
 		})
+	}
+}
+
+// TestRingContextStress hammers a tiny ring with producers whose contexts expire at random while a slow
+// consumer keeps the ring full. Every command whose Put succeeded must be delivered exactly once and in
+// a consistent state, and nothing that was rejected may show up.
+func TestRingContextStress(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	const producers, perProducer = 32, 200
+	ring := newRing(2) // 4 slots
+
+	var (
+		mu       sync.Mutex
+		accepted = make(map[string]int)
+		rejected int
+		wg       sync.WaitGroup
+		done     atomic.Bool
+	)
+	for p := range producers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(p)))
+			for i := range perProducer {
+				name := strconv.Itoa(p) + "-" + strconv.Itoa(i)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(rng.Intn(300))*time.Microsecond)
+				var err error
+				if i%2 == 0 {
+					_, err = ring.PutOne(ctx, cmds.NewCompleted([]string{name}))
+				} else {
+					_, err = ring.PutMulti(ctx, cmds.NewMultiCompleted([][]string{{name}, {"b"}}), nil)
+				}
+				cancel()
+				mu.Lock()
+				if err == nil {
+					accepted[name]++
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					rejected++
+				} else {
+					t.Errorf("unexpected error %v", err)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	go func() { wg.Wait(); done.Store(true) }()
+
+	delivered := make(map[string]int)
+	for n := 0; ; {
+		one, multi, _ := ring.NextWriteCmd()
+		var name string
+		switch {
+		case !one.IsEmpty():
+			name = one.Commands()[0]
+		case len(multi) != 0:
+			name = multi[0].Commands()[0]
+		default:
+			if done.Load() && ring.inflight() == 0 {
+				goto finished
+			}
+			runtime.Gosched()
+			continue
+		}
+		if _, _, ch, _ := ring.NextResultCh(); ch == nil {
+			t.Fatal("expected a result channel")
+		}
+		ring.FinishResult()
+		delivered[name]++
+		if n++; n%4 == 0 {
+			time.Sleep(50 * time.Microsecond) // slow consumer: keep the ring full
+		}
+	}
+finished:
+	mu.Lock()
+	defer mu.Unlock()
+	if len(accepted) == 0 || rejected == 0 {
+		t.Fatalf("the test is vacuous: accepted=%d rejected=%d", len(accepted), rejected)
+	}
+	if len(delivered) != len(accepted) {
+		t.Fatalf("delivered %d commands but %d were accepted", len(delivered), len(accepted))
+	}
+	for name, c := range delivered {
+		if c != 1 || accepted[name] != 1 {
+			t.Fatalf("command %s: delivered %d times, accepted %d times", name, c, accepted[name])
+		}
+	}
+	if got := ring.inflight(); got != 0 {
+		t.Fatalf("inflight should be 0, got %d", got)
+	}
+	if got := ring.waiters.Load(); got != 0 {
+		t.Fatalf("waiters should be 0, got %d", got)
+	}
+	t.Logf("accepted=%d rejected=%d", len(accepted), rejected)
+}
+
+func BenchmarkRingPut(b *testing.B) {
+	ring := newRing(DefaultRingScale)
+	cmd := cmds.NewCompleted([]string{"GET", "k"})
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() { // a stand-in for the pipe's writer and reader goroutines
+		defer close(finished)
+		for {
+			one, multi, _ := ring.NextWriteCmd()
+			if one.IsEmpty() && len(multi) == 0 {
+				select {
+				case <-stop:
+					return
+				default:
+					runtime.Gosched()
+					continue
+				}
+			}
+			ring.NextResultCh()
+			ring.FinishResult()
+		}
+	}()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			ring.PutOne(ctx, cmd)
+		}
+	})
+	b.StopTimer()
+	for ring.inflight() != 0 {
+		runtime.Gosched()
+	}
+	close(stop)
+	<-finished
+}
+
+// BenchmarkRingPutNotFull measures the common case: the ring never fills up.
+func BenchmarkRingPutNotFull(b *testing.B) {
+	ring := newRing(DefaultRingScale)
+	cmd := cmds.NewCompleted([]string{"GET", "k"})
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ring.PutOne(ctx, cmd)
+		ring.NextWriteCmd()
+		ring.NextResultCh()
+		ring.FinishResult()
 	}
 }
 
