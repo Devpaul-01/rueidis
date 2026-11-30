@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,4 +136,43 @@ func TestRing(t *testing.T) {
 		}
 		t.Fatal("Should sleep")
 	})
+}
+
+func TestRingInflightAccounting(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	ring := newRing(1) // 2 slots
+	if ring.size != 2 {
+		t.Fatalf("unexpected ring size %d", ring.size)
+	}
+	for round := range 5 {
+		for i := range int(ring.size) {
+			if _, err := ring.PutOne(context.Background(), cmds.NewCompleted([]string{strconv.Itoa(round*10 + i)})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := ring.inflight(); got != int32(ring.size) {
+			t.Fatalf("round %d: inflight should be %d once the ring is full, got %d", round, ring.size, got)
+		}
+		for i := range int(ring.size) {
+			if cmd, _, _ := ring.NextWriteCmd(); cmd.IsEmpty() {
+				t.Fatalf("round %d: expected a command to write", round)
+			}
+			if _, _, ch, _ := ring.NextResultCh(); ch == nil {
+				t.Fatalf("round %d: expected a result channel", round)
+			}
+			ring.FinishResult()
+			if got, want := ring.inflight(), int32(ring.size)-int32(i)-1; got != want {
+				t.Fatalf("round %d: inflight should be %d after recycling a slot, got %d", round, want, got)
+			}
+		}
+	}
+	if got := ring.waiters.Load(); got != 0 {
+		t.Fatalf("waiters should be 0, got %d", got)
+	}
+}
+
+// inflight returns the number of positions claimed but not yet recycled.
+func (r *ring) inflight() int32 {
+	return int32(atomic.LoadUint32(&r.write) - atomic.LoadUint32(&r.released))
 }
